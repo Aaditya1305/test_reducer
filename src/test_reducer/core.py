@@ -1,33 +1,39 @@
 """The analysis pipeline.
 
-    baseline run ──► mutants ──► kill matrix ──► minimal suite ──► Report
-    (outcome,        (AST ops,    (only tests      (set cover over
-     duration,        per file)    covering the     killed mutants
-     coverage)                     mutated line)    + covered lines)
+    baseline ×N ──► mutants ──► kill matrix ──► minimal suite ──► verification ──► Report
+    (outcome,       (AST ops,    (fork server,    (set cover over   (re-run the reduced
+     duration,       TCE filter)  covering tests   killed mutants    suite on every mutant
+     coverage,                    only, all of     + covered lines)  a removed test killed;
+     flakiness)                   them)                              drop cells that don't
+                                                                     reproduce and re-solve)
 """
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import importlib
 import os
 import random
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from . import __version__
-from .config import Config
+from . import __version__, _git
+from .config import Config, ConfigError
 from .model import (
-    ERROR, FAILING, KEPT, KILLED, NO_COVERAGE, REDUNDANT, SURVIVED, TIMEOUT,
+    ERROR, FAILING, FLAKY, KEPT, KILLED, NO_COVERAGE, REDUNDANT, SURVIVED, TIMEOUT,
     Mutant, Report, Summary, TestResult, short_nodeid,
 )
 from .mutation import SourceModule, get_operators
 from .reduce import reduce_suite, requirement_sets
-from .runner.pytest_runner import PytestRunner, default_python
+from .runner.pytest_runner import MutantJob, MutantOutcome, PytestRunner, default_python
 
 Progress = Callable[..., None]
+VERIFY_ROUNDS = 3
 
 
 class AnalysisError(RuntimeError):
@@ -58,131 +64,262 @@ def analyze(config: Config, progress: Optional[Progress] = None) -> Report:
         raise AnalysisError("no Python source files found to mutate")
     python = config.python or default_python(root)
     runner = PytestRunner(root, python, config.pytest_args, config.tests,
-                          operators=config.operators or None, plugins=config.plugins)
+                          isolate=config.isolate, source_files=[str(f) for f in files])
     warnings: List[str] = []
+    stats: Dict[str, int] = {}
     try:
         runner.probe()
-
-        # 1. Baseline -------------------------------------------------------
-        progress("baseline", python=python, files=len(files))
-        base = runner.run(targets=[str(f) for f in files])
-        tests: Dict[str, TestResult] = {}
-        test_paths: Dict[str, str] = {}
-        for nodeid, ev in base.results.items():
-            lines = {_rel(p, root): ls for p, ls in (ev.get("lines") or {}).items()}
-            tests[nodeid] = TestResult(
-                nodeid=nodeid, file=_rel(ev["path"], root), outcome=ev["outcome"],
-                duration=round(ev.get("duration", 0.0), 6), lines=lines,
-            )
-            test_paths[nodeid] = ev["path"]
-        if not tests:
-            raise AnalysisError("pytest collected no tests.\n\n" + base.output.strip()[-3000:])
+        tests, test_paths, global_lines = _baseline(runner, config, files, warnings, progress)
         passing = [t for t in tests.values() if t.passed]
-        if not passing:
-            raise AnalysisError("no test passes without mutations.\n\n" + base.output.strip()[-3000:])
-        failing = [t for t in tests.values() if not t.passed]
-        if failing:
-            warnings.append(f"{len(failing)} test(s) failed or were skipped in the baseline run; they are left untouched")
-        if base.collect_errors:
-            warnings.append(f"{len(base.collect_errors)} collection error(s) in the baseline run")
-        if not any(t.lines for t in passing) and not base.global_lines:
-            warnings.append(
-                "tests never executed the source files being mutated. If your package is installed "
-                "into site-packages, reinstall it in editable mode (`pip install -e .`) or set --source."
-            )
-        progress("baseline_done", tests=len(tests), passing=len(passing), wall=base.wall)
-
-        # 2. Mutants --------------------------------------------------------
-        order = {t.nodeid: i for i, t in enumerate(passing)}
-        line_tests: Dict[Tuple[str, int], Set[str]] = {}
-        for t in passing:
-            for f, ls in t.lines.items():
-                for ln in ls:
-                    line_tests.setdefault((f, ln), set()).add(t.nodeid)
-        global_lines = {(_rel(p, root), ln) for p, ls in base.global_lines.items() for ln in ls}
-        all_passing = [t.nodeid for t in passing]
-
-        mutants: List[Mutant] = []
-        abs_path: Dict[str, str] = {}
-        for f in files:
-            rel = _rel(str(f), root)
-            abs_path[rel] = str(f)
-            try:
-                module = SourceModule(str(f), operators=operators)
-            except (SyntaxError, UnicodeDecodeError) as exc:
-                warnings.append(f"skipped {rel}: {exc}")
-                continue
-            for p in module.points:
-                m = Mutant(
-                    id=f"{rel}:{p.index}", file=rel, index=p.index, line=p.line, col=p.col,
-                    operator=p.operator, description=p.description,
-                    original=p.original, replacement=p.replacement, lines=list(p.lines),
-                )
-                if any((rel, ln) in global_lines for ln in p.lines):
-                    m.covered_by = list(all_passing)
-                else:
-                    covering: Set[str] = set()
-                    for ln in p.lines:
-                        covering |= line_tests.get((rel, ln), set())
-                    m.covered_by = sorted(covering, key=order.__getitem__)
-                if not m.covered_by:
-                    m.status = NO_COVERAGE
-                mutants.append(m)
-
+        if config.since:
+            _mark_candidates(config, tests, test_paths, warnings)
+        mutants, modules, filtered = _generate(config, files, operators, passing, global_lines, warnings)
         todo = [m for m in mutants if not m.status]
         if config.max_mutants and len(todo) > config.max_mutants:
-            rng = random.Random(config.seed)
-            sample = {m.id for m in rng.sample(todo, config.max_mutants)}
+            sample = {m.id for m in random.Random(config.seed).sample(todo, config.max_mutants)}
             dropped = len(todo) - len(sample)
             mutants = [m for m in mutants if m.status or m.id in sample]
             todo = [m for m in todo if m.id in sample]
-            warnings.append(f"sampled {len(todo)} of {len(todo) + dropped} covered mutants (--max-mutants)")
+            warnings.append(f"sampled {len(todo)} of {len(todo) + dropped} covered mutants (--max-mutants): "
+                            "verdicts are approximate")
 
-        # 3. Kill matrix ----------------------------------------------------
+        order = {t.nodeid: i for i, t in enumerate(passing)}
         durations = {t.nodeid: t.duration for t in passing}
-        overhead = max(0.5, base.wall - sum(t.duration for t in tests.values()))
-        progress("mutants", total=len(mutants), todo=len(todo), jobs=config.jobs)
+        overhead = max(0.5, getattr(runner, "baseline_wall", 1.0) - sum(durations.values()))
 
-        def run_one(m: Mutant):
-            budget = sum(durations[t] for t in m.covered_by)
+        def execute(m: Mutant, tests: List[str]) -> MutantOutcome:
+            budget = sum(durations[t] for t in tests)
             timeout = 2 * overhead + config.timeout_grace + config.timeout_factor * budget
-            return runner.run_mutant(abs_path[m.file], m.index, m.covered_by, test_paths, timeout)
-
-        done = 0
-        with ThreadPoolExecutor(max_workers=config.jobs) as pool:
-            futures = {pool.submit(run_one, m): m for m in todo}
+            module, index = modules[m.file], m.index
+            src = runner.workdir / "mutants" / f"{re.sub(r'[^A-Za-z0-9]+', '_', m.id)}.py"
+            src.parent.mkdir(exist_ok=True)
+            src.write_text(module.mutant_source(index), encoding="utf-8")
             try:
-                for fut in as_completed(futures):
-                    m = futures[fut]
-                    out = fut.result()
-                    if out.invalid or out.error:
-                        m.status = ERROR
-                    elif out.killers or out.crashed:
-                        m.status = KILLED
-                    elif out.timed_out:
-                        m.status = TIMEOUT
-                    else:
-                        m.status = SURVIVED
-                    m.killers = sorted(set(out.killers) | set(out.timed_out) | set(out.crashed),
-                                       key=order.__getitem__)
-                    m.crashed = list(out.crashed)
-                    m.detail = out.status_detail
-                    done += 1
-                    progress("mutant_done", mutant=m, done=done, todo=len(todo))
-            except KeyboardInterrupt:
-                for f in futures:
-                    f.cancel()
-                raise
+                job = MutantJob(file=str(config.root / m.file), source=str(src),
+                                scope=module.points[index].scope, tests=tests)
+                out = runner.run_mutant(job, test_paths, timeout)
+            finally:
+                src.unlink()
+            stats[out.mode] = stats.get(out.mode, 0) + 1
+            return out
+
+        # 3. Kill matrix ------------------------------------------------------
+        progress("mutants", total=len(mutants) + filtered, todo=len(todo), filtered=filtered,
+                 jobs=config.jobs, mode="isolated" if config.isolate or not runner.use_fork else "fork")
+        for i, (m, out) in enumerate(_parallel(config.jobs, todo, lambda m: execute(m, m.covered_by)), 1):
+            _record(m, out, order)
+            progress("mutant_done", mutant=m, done=i, todo=len(todo))
+
+        # 4. Reduce, then 5. verify and re-solve until the matrix is stable ----
+        report = build_report(config, tests, mutants, warnings, python)
+        if config.verify:
+            report = _verify(config, report, tests, mutants, warnings, python, execute, progress)
     finally:
         runner.cleanup()
 
-    # 4. Reduce -------------------------------------------------------------
-    report = build_report(config, tests, mutants, warnings, python)
+    report.settings["execution"] = stats
+    report.fingerprints = fingerprints(config, report)
+    report.summary.mutants_filtered = filtered
     report.summary.elapsed = round(time.monotonic() - started, 2)
     progress("done", report=report)
     return report
 
 
+# --------------------------------------------------------------------------- #
+def _parallel(jobs: int, items: List[Mutant], fn) -> Iterable[Tuple[Mutant, MutantOutcome]]:
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {pool.submit(fn, m): m for m in items}
+        try:
+            for fut in as_completed(futures):
+                yield futures[fut], fut.result()
+        except BaseException:
+            for f in futures:
+                f.cancel()
+            raise
+
+
+def _record(m: Mutant, out: MutantOutcome, order: Dict[str, int]) -> None:
+    if out.invalid or out.error:
+        m.status = ERROR
+    elif out.killers or out.crashed:
+        m.status = KILLED
+    elif out.timed_out:
+        m.status = TIMEOUT
+    else:
+        m.status = SURVIVED
+    m.killers = sorted(set(out.killers) | set(out.timed_out) | set(out.crashed), key=order.__getitem__)
+    m.crashed = list(out.crashed)
+    m.detail = out.status_detail
+
+
+def _baseline(runner: PytestRunner, config: Config, files: List[Path], warnings: List[str],
+              progress: Progress):
+    """Run the suite N times with per-test coverage; flag tests whose outcome changes."""
+    root = config.root
+    tests: Dict[str, TestResult] = {}
+    test_paths: Dict[str, str] = {}
+    global_lines: Set[Tuple[str, int]] = set()
+    outcomes: Dict[str, Set[str]] = {}
+    wall = 0.0
+    collect_errors = 0
+    for run in range(config.baseline_runs):
+        progress("baseline", run=run + 1, runs=config.baseline_runs, python=runner.python, files=len(files))
+        base = runner.run(targets=[str(f) for f in files])
+        wall = base.wall if run == 0 else min(wall, base.wall)
+        collect_errors = max(collect_errors, len(base.collect_errors))
+        if run == 0 and not base.results:
+            raise AnalysisError("pytest collected no tests.\n\n" + base.output.strip()[-3000:])
+        for nodeid, ev in base.results.items():
+            outcomes.setdefault(nodeid, set()).add(ev["outcome"])
+            lines = {_rel(p, root): ls for p, ls in (ev.get("lines") or {}).items()}
+            t = tests.get(nodeid)
+            if t is None:
+                pinned = bool(ev.get("keep")) or any(fnmatch.fnmatch(nodeid, pat) for pat in config.keep)
+                tests[nodeid] = TestResult(nodeid=nodeid, file=_rel(ev["path"], root), outcome=ev["outcome"],
+                                           duration=round(ev.get("duration", 0.0), 6), lines=lines,
+                                           pinned=pinned)
+                test_paths[nodeid] = ev["path"]
+            else:  # union of coverage across runs
+                for f, ls in lines.items():
+                    t.lines[f] = sorted(set(t.lines.get(f, [])) | set(ls))
+        global_lines |= {(_rel(p, root), ln) for p, ls in base.global_lines.items() for ln in ls}
+        if run == 0 and not any(ev["outcome"] == "passed" for ev in base.results.values()):
+            raise AnalysisError("no test passes without mutations.\n\n" + base.output.strip()[-3000:])
+    runner.baseline_wall = wall
+
+    flaky = [n for n, seen in outcomes.items() if len(seen) > 1]
+    for nodeid in flaky:
+        tests[nodeid].outcome = FLAKY
+    failing = [t for t in tests.values() if t.outcome not in ("passed", FLAKY)]
+    if failing:
+        warnings.append(f"{len(failing)} test(s) failed or were skipped in the baseline run; they are left untouched")
+    if flaky:
+        warnings.append(f"{len(flaky)} flaky test(s) changed outcome between baseline runs; they are left "
+                        "untouched and never credited with kills")
+    if collect_errors:
+        warnings.append(f"{collect_errors} collection error(s) in the baseline run")
+    passing = [t for t in tests.values() if t.passed]
+    if not any(t.lines for t in passing) and not global_lines:
+        warnings.append(
+            "tests never executed the source files being mutated. If your package is installed "
+            "into site-packages, reinstall it in editable mode (`pip install -e .`) or set --source."
+        )
+    progress("baseline_done", tests=len(tests), passing=len(passing), wall=wall, flaky=len(flaky))
+    return tests, test_paths, global_lines
+
+
+def _mark_candidates(config: Config, tests: Dict[str, TestResult], test_paths: Dict[str, str],
+                     warnings: List[str]) -> None:
+    changed = _git.changed_files(config.root, config.since)
+    if changed is None:
+        raise ConfigError(f"--since {config.since}: needs a git repository and an existing ref")
+    changed_set = {os.path.realpath(p) for p in changed}
+    for nodeid, t in tests.items():
+        t.candidate = os.path.realpath(test_paths[nodeid]) in changed_set
+    if not any(t.candidate for t in tests.values()):
+        warnings.append(f"no test files changed since {config.since}: nothing to evaluate")
+
+
+def _generate(config: Config, files: List[Path], operators, passing: List[TestResult],
+              global_lines: Set[Tuple[str, int]], warnings: List[str]):
+    """Mutants for every source file, with the tests that reach each one."""
+    root = config.root
+    order = {t.nodeid: i for i, t in enumerate(passing)}
+    line_tests: Dict[Tuple[str, int], Set[str]] = {}
+    for t in passing:
+        for f, ls in t.lines.items():
+            for ln in ls:
+                line_tests.setdefault((f, ln), set()).add(t.nodeid)
+    all_passing = [t.nodeid for t in passing]
+    candidates = {t.nodeid for t in passing if t.candidate}
+    mutants: List[Mutant] = []
+    modules: Dict[str, SourceModule] = {}
+    filtered = 0
+    for f in files:
+        rel = _rel(str(f), root)
+        try:
+            module = SourceModule(str(f), operators=operators)
+        except (SyntaxError, UnicodeDecodeError) as exc:
+            warnings.append(f"skipped {rel}: {exc}")
+            continue
+        modules[rel] = module
+        wanted = []
+        for p in module.points:
+            if any((rel, ln) in global_lines for ln in p.lines):
+                covered = list(all_passing)
+            else:
+                covering: Set[str] = set()
+                for ln in p.lines:
+                    covering |= line_tests.get((rel, ln), set())
+                covered = sorted(covering, key=order.__getitem__)
+            if config.since and not candidates.intersection(covered):
+                continue  # only mutants a changed test reaches can tell whether it adds anything
+            wanted.append((p, covered))
+        module.classify([p for p, _ in wanted])
+        for p, covered in wanted:
+            if p.redundancy:
+                filtered += 1
+                continue
+            m = Mutant(id=f"{rel}:{p.index}", file=rel, index=p.index, line=p.line, col=p.col,
+                       operator=p.operator, description=p.description, original=p.original,
+                       replacement=p.replacement, lines=list(p.lines), covered_by=covered)
+            if not covered:
+                m.status = NO_COVERAGE
+            mutants.append(m)
+    return mutants, modules, filtered
+
+
+def _verify(config: Config, report: Report, tests: Dict[str, TestResult], mutants: List[Mutant],
+            warnings: List[str], python: str, execute, progress: Progress) -> Report:
+    """Confirm the reduced suite still kills every mutant a removed test killed.
+
+    Cells that do not reproduce (flaky or order-dependent kills) are dropped
+    from the matrix and the reduction is solved again, so no removal rests on
+    an unrepeatable observation.
+    """
+    order = {nodeid: i for i, nodeid in enumerate(tests)}
+    verified: Set[str] = set()
+    unstable_total = 0
+    for _ in range(VERIFY_ROUNDS):
+        kept = {t.nodeid for t in report.kept}
+        removed = {t.nodeid for t in report.redundant}
+        todo = [m for m in mutants if m.status in (KILLED, TIMEOUT) and m.id not in verified
+                and removed.intersection(m.killers)]
+        work = [(m, [t for t in m.covered_by if t in kept]) for m in todo]
+        work = [(m, ts) for m, ts in work if ts]
+        if not work:
+            break
+        progress("verify", todo=len(work))
+        unstable_round = 0
+        jobs = {m.id: ts for m, ts in work}
+        for m, out in _parallel(config.jobs, [m for m, _ in work], lambda m: execute(m, jobs[m.id])):
+            reproduced = set(out.killers) | set(out.timed_out) | set(out.crashed)
+            claimed = [k for k in m.killers if k in jobs[m.id]]
+            lost = [k for k in claimed if k not in reproduced]
+            if lost:
+                unstable_round += len(lost)
+                m.killers = [k for k in m.killers if k not in lost]
+                m.crashed = [k for k in m.crashed if k not in lost]
+                if not m.killers:
+                    m.status = SURVIVED
+            else:
+                verified.add(m.id)
+        unstable_total += unstable_round
+        report.summary.mutants_verified = len(verified)
+        if not unstable_round:
+            break
+        report = build_report(config, tests, mutants, warnings, python)
+    report.summary.mutants_verified = len(verified)
+    report.summary.unstable_cells = unstable_total
+    if unstable_total:
+        warnings.append(f"{unstable_total} kill(s) did not reproduce on re-run and were discarded "
+                        "(flaky or order-dependent tests)")
+        report.warnings = list(warnings)
+    progress("verify_done", verified=len(verified), unstable=unstable_total)
+    return report
+
+
+# --------------------------------------------------------------------------- #
 def build_report(config: Config, tests: Dict[str, TestResult], mutants: List[Mutant],
                  warnings: List[str], python: str = "") -> Report:
     """Turn a kill matrix into a reduced suite with explanations."""
@@ -212,24 +349,32 @@ def build_report(config: Config, tests: Dict[str, TestResult], mutants: List[Mut
         for k in m.killers:
             if k in reqs:
                 reqs[k].add(("m", m.id))
+    required = [t.nodeid for t in passing if t.pinned or not t.candidate]
     red = reduce_suite(reqs, {t.nodeid: t.duration for t in passing},
-                       optimize=config.optimize, strategy=config.strategy)
+                       optimize=config.optimize, strategy=config.strategy, required=required)
 
     for t in tests.values():
         t.kills = kills.get(t.nodeid, [])
-        if not t.passed:
+        t.covered_by, t.duplicate_of = [], None
+        if t.outcome == FLAKY:
+            t.status, t.reason = FLAKY, "outcome changed between baseline runs; not analysed"
+        elif not t.passed:
             t.status, t.reason = FAILING, f"{t.outcome} in baseline run; not analysed"
     for nodeid in red.kept:
         t = tests[nodeid]
         t.status = KEPT
         sole = sole_killer.get(nodeid, 0)
         only_lines = sum(1 for ln in lines[nodeid] if len(line_owner[ln]) == 1)
-        if sole:
-            t.reason = f"only test that kills {sole} mutant{'s' if sole != 1 else ''}"
+        if t.pinned:
+            t.reason = "pinned (@pytest.mark.keep or a `keep` pattern)"
+        elif not t.candidate:
+            t.reason = f"unchanged since {config.since}; not a candidate"
+        elif sole:
+            t.reason = f"essential: only test that kills {sole} mutant{'s' if sole != 1 else ''}"
         elif config.keep_coverage and only_lines:
-            t.reason = f"only test that runs {only_lines} line{'s' if only_lines != 1 else ''}"
+            t.reason = f"essential: only test that runs {only_lines} line{'s' if only_lines != 1 else ''}"
         else:
-            t.reason = f"kills {len(t.kills)} mutant{'s' if len(t.kills) != 1 else ''}; needed for the minimal set"
+            t.reason = f"kills {len(t.kills)} mutant{'s' if len(t.kills) != 1 else ''}; chosen for the minimal set"
     for nodeid in red.removed:
         t = tests[nodeid]
         t.status = REDUNDANT
@@ -240,9 +385,11 @@ def build_report(config: Config, tests: Dict[str, TestResult], mutants: List[Mut
         elif not t.kills:
             t.reason = "kills 0 mutants: assertions are missing or too weak"
         elif t.duplicate_of:
-            t.reason = f"duplicate of {short_nodeid(t.duplicate_of, nodeid)}"
+            t.reason = f"duplicate of {short_nodeid(t.duplicate_of, nodeid)} (same kills, same lines)"
+        elif len(t.covered_by) == 1:
+            t.reason = f"subsumed by {short_nodeid(t.covered_by[0], nodeid)}"
         else:
-            t.reason = "subsumed by " + ", ".join(short_nodeid(c, nodeid) for c in t.covered_by)
+            t.reason = "covered by " + " + ".join(short_nodeid(c, nodeid) for c in t.covered_by)
 
     s = Summary()
     s.tests_total = len(tests)
@@ -277,12 +424,40 @@ def build_report(config: Config, tests: Dict[str, TestResult], mutants: List[Mut
             "optimize": config.optimize,
             "strategy": config.strategy,
             "max_mutants": config.max_mutants,
+            "since": config.since,
+            "commit": _git.head(root),
             "python": os.path.relpath(python, root) if python and python.startswith(str(root)) else python,
         },
-        warnings=warnings,
+        warnings=list(warnings),
         tool_version=__version__,
         created=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def fingerprints(config: Config, report: Report) -> Dict[str, str]:
+    """Content hashes of everything a verdict depends on (sources, tests, conftests)."""
+    root = config.root
+    paths: Set[Path] = {root / f for f in report.sources}
+    for t in report.tests.values():
+        test_file = root / t.file
+        paths.add(test_file)
+        d = test_file.parent
+        while True:
+            conftest = d / "conftest.py"
+            if conftest.exists():
+                paths.add(conftest)
+            if d == root or root not in d.parents:
+                break
+            d = d.parent
+    out = {}
+    for p in sorted(paths):
+        if p.is_file():
+            out[_rel(str(p), root)] = _sha(p)
+    return out
 
 
 def save_report(report: Report, config: Config) -> Path:

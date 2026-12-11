@@ -56,14 +56,24 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
     add(f"  {st('Mutants', 'bold'):<20} " + " · ".join(parts))
     score_color = "green" if s.mutation_score >= 80 else "yellow" if s.mutation_score >= 60 else "red"
     add(f"  {st('Score', 'bold'):<20} " + st(f"{s.mutation_score:.1f}%", score_color, "bold") + " mutation score")
+    add(f"  {st('Scope', 'bold'):<20} " + st(_scope(report), "dim"))
     add("")
 
-    if s.tests_redundant:
+    since = report.settings.get("since")
+    candidates = [t for t in report.tests.values() if t.candidate and t.passed]
+    if s.tests_redundant and since:
+        add("  " + st("✂  ", "magenta")
+            + st(f"{s.tests_redundant} of {plural(len(candidates), 'test')} changed since {since}", "bold")
+            + st(" add nothing", "magenta", "bold")
+            + st("   the existing suite already catches every bug they catch", "dim"))
+    elif s.tests_redundant:
         guarantees = "same mutation score" + (", same line coverage" if report.settings.get("keep_coverage", True) else "")
         add("  " + st("✂  ", "magenta") + st(f"{s.tests_passing} → {s.tests_kept} tests", "bold")
             + st(f"  (−{s.reduction:.0f}%)", "magenta", "bold") + st(f"   {guarantees}", "dim"))
         if s.duration_full:
             add(st(f"     {seconds(s.duration_full)} → {seconds(s.duration_kept)} test time", "dim"))
+    elif since:
+        add("  " + st(f"✓  All {plural(len(candidates), 'test')} changed since {since} earn their place.", "green", "bold"))
     else:
         add("  " + st("✓  Every test earns its place — nothing to remove.", "green", "bold"))
     add("")
@@ -115,6 +125,24 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
             add(f"    {st(cmd, 'cyan'):<{38 if not color else 47}} {st(what, 'dim')}")
         add("")
     return "\n".join(out)
+
+
+def _scope(report: Report) -> str:
+    """What the verdicts are measured against: they hold for this code, not forever."""
+    st = report.settings
+    parts = [f"commit {st['commit']}" if st.get("commit") else "working tree"]
+    ops = st.get("operators") or []
+    if ops:
+        parts.append(plural(len(ops), "operator"))
+    if st.get("since"):
+        parts.append(f"tests changed since {st['since']}")
+    s = report.summary
+    if s.mutants_verified:
+        check = f"verified on {plural(s.mutants_verified, 'mutant')}"
+        if s.unstable_cells:
+            check += f" ({s.unstable_cells} unstable kills dropped)"
+        parts.append(check)
+    return " · ".join(parts)
 
 
 def _test_list(out, st, tests, limit, mark, color, w, describe) -> None:

@@ -61,12 +61,13 @@ class Problem:
         return once & ~twice
 
 
-def greedy(problem: Problem, optimize: str = "count") -> List[str]:
-    """Essential tests first, then greedy set cover, then drop leftovers."""
+def greedy(problem: Problem, optimize: str = "count", required: Iterable[str] = ()) -> List[str]:
+    """Required and essential tests first, then greedy set cover, then drop leftovers."""
     bits, cost, rank, order = problem.bits, problem.cost, problem.rank, problem.order
-    # 1. Tests that are the only ones satisfying some requirement are mandatory.
+    required = set(required)
+    # 1. Pinned tests, and tests that are the only ones satisfying some requirement.
     unique_bits = problem.unique_bits()
-    kept = [t for t in problem.tests if bits[t] & unique_bits]
+    kept = [t for t in problem.tests if t in required or bits[t] & unique_bits]
     covered = 0
     for t in kept:
         covered |= bits[t]
@@ -89,6 +90,8 @@ def greedy(problem: Problem, optimize: str = "count") -> List[str]:
         remaining &= ~bits[best]
     # 3. Reverse elimination: drop kept tests whose work others already do.
     for t in sorted(kept, key=lambda t: (-rank[t], -order[t])):
+        if t in required:
+            continue
         others = 0
         for o in kept:
             if o != t:
@@ -106,6 +109,7 @@ def reduce_suite(
     cost: Optional[Mapping[str, float]] = None,
     optimize: str = "count",
     strategy: str = "greedy",
+    required: Iterable[str] = (),
 ) -> Reduction:
     """Compute a minimal suite and explain every decision.
 
@@ -113,7 +117,7 @@ def reduce_suite(
     ids, covered lines). The result keeps the union of requirements intact.
     """
     problem = Problem(requirements, cost or {})
-    kept = STRATEGIES[strategy](problem, optimize=optimize)
+    kept = STRATEGIES[strategy](problem, optimize=optimize, required=required)
     kept_set = set(kept)
     bits = problem.bits
 

@@ -64,8 +64,9 @@ def _pytest(root, *args):
     return proc.stdout.strip().splitlines()[-1]
 
 
-def test_full_workflow(make_project, capsys):
+def test_full_workflow(make_project, capsys, monkeypatch):
     root = make_project(PROJECT)
+    monkeypatch.chdir(root)  # a mutant of test-reducer itself must never write into the repo
     assert main(["--root", str(root), "--python", sys.executable, "-q", "-j", "4"]) == 0
     console = capsys.readouterr().out
     assert "5 → 3 tests" in console
@@ -86,7 +87,7 @@ def test_full_workflow(make_project, capsys):
 
     redundant = {t.nodeid.split("::")[1]: t.reason for t in report.redundant}
     assert redundant == {
-        "test_clamp_high_again": "duplicate of test_clamp_high",
+        "test_clamp_high_again": "duplicate of test_clamp_high (same kills, same lines)",
         "test_clamp_runs": "kills 0 mutants: assertions are missing or too weak",
     }
 

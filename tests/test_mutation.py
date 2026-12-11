@@ -55,11 +55,22 @@ def test_skips_code_that_should_not_be_mutated():
     assert sorted(op for op, _, _ in found) == ["constant", "return"]
 
 
-def test_mutated_code_changes_behaviour_and_leaves_tree_intact():
-    module = SourceModule("m.py", "def f(a, b):\n    return a + b\n")
-    index = next(p.index for p in module.points if p.operator == "arithmetic")
+def test_mutant_source_changes_behaviour_and_keeps_line_numbers():
+    source = "def f(a, b):\n    return (a +\n            b)\n\ndef g():\n    return 1\n"
+    module = SourceModule("m.py", source)
+    point = next(p for p in module.points if p.operator == "arithmetic")
+    mutated = module.mutant_source(point.index)
+    assert mutated.count("\n") == source.count("\n")
     namespace = {}
-    exec(module.mutated_code(index), namespace)
+    exec(compile(mutated, "m.py", "exec"), namespace)
     assert namespace["f"](5, 3) == 2  # + became -
-    exec(compile(module.tree, "m.py", "exec"), namespace)
-    assert namespace["f"](5, 3) == 8  # original restored
+    assert namespace["g"].__code__.co_firstlineno == 5  # later code did not move
+    assert point.scope == ("f", 1)  # function name + first line, used for hot-patching
+
+
+def test_equivalent_and_duplicate_mutants_are_filtered():
+    module = SourceModule("m.py", "def f(x):\n    return x + (1 + 1)\n")
+    module.classify()
+    constants = [p.redundancy for p in module.points if p.operator == "constant"]
+    # Both `1 -> 2` mutants compile to the same bytecode (x + 3): only the first is run.
+    assert constants == ["", "duplicate"]

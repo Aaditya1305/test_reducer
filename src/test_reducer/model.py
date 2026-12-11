@@ -24,6 +24,7 @@ ERROR = "error"  # infrastructure problem; excluded from the score
 KEPT = "kept"
 REDUNDANT = "redundant"
 FAILING = "failing"  # failed or was skipped without mutation; never touched
+FLAKY = "flaky"  # outcome changed between baseline runs; never touched
 
 
 def short_nodeid(nodeid: str, relative_to: str) -> str:
@@ -44,6 +45,10 @@ class TestResult:
     lines: Dict[str, List[int]] = field(default_factory=dict)
     kills: List[str] = field(default_factory=list)
     status: str = ""
+    #: Marked ``@pytest.mark.keep`` or matched a ``keep`` pattern: never removed.
+    pinned: bool = False
+    #: Only tests changed since ``--since REF`` are candidates for removal.
+    candidate: bool = True
     #: Why a test was kept or removed, e.g. "only test killing 3 mutants".
     reason: str = ""
     #: For redundant tests: kept tests that together catch everything this one does.
@@ -92,6 +97,12 @@ class Summary:
     mutants_no_coverage: int = 0
     mutants_timeout: int = 0
     mutants_error: int = 0
+    #: equivalent/duplicate/invalid mutants skipped before running (bytecode-identical)
+    mutants_filtered: int = 0
+    #: mutants re-run against the reduced suite to confirm it still kills them
+    mutants_verified: int = 0
+    #: kill-matrix cells that did not reproduce on re-run (dropped as unreliable)
+    unstable_cells: int = 0
     duration_full: float = 0.0
     duration_kept: float = 0.0
     elapsed: float = 0.0
@@ -121,6 +132,8 @@ class Report:
     duplicates: List[List[str]] = field(default_factory=list)
     settings: Dict[str, Any] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    #: content hashes of sources, test files and conftests, to detect staleness
+    fingerprints: Dict[str, str] = field(default_factory=dict)
     version: int = SCHEMA_VERSION
     tool_version: str = ""
     created: str = ""
@@ -160,6 +173,7 @@ class Report:
             duplicates=data.get("duplicates", []),
             settings=data.get("settings", {}),
             warnings=data.get("warnings", []),
+            fingerprints=data.get("fingerprints", {}),
             version=data.get("version", SCHEMA_VERSION),
             tool_version=data.get("tool_version", ""),
             created=data.get("created", ""),

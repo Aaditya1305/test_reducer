@@ -52,6 +52,13 @@ def _parser() -> argparse.ArgumentParser:
                      help="also keep every source line covered (default: on)")
     run.add_argument("--max-mutants", type=int, metavar="N", help="analyse a random sample of N mutants (quick look)")
     run.add_argument("--seed", type=int, help="random seed for --max-mutants")
+    run.add_argument("--since", metavar="REF", help="PR mode: only judge tests in files changed since git REF (e.g. main)")
+    run.add_argument("--keep", action="append", metavar="GLOB", help="never remove tests whose node id matches GLOB")
+    run.add_argument("--isolate", action="store_true", default=None,
+                     help="run each mutant in a fresh process instead of the fork server (slower, safest)")
+    run.add_argument("--verify", action=argparse.BooleanOptionalAction, default=None,
+                     help="re-run the reduced suite on mutants removed tests killed (default: on)")
+    run.add_argument("--baseline-runs", type=int, metavar="N", help="baseline repetitions for flaky-test detection (default: 2)")
     run.add_argument("--timeout-factor", type=float, help="mutant timeout as a multiple of the normal test time")
     run.add_argument("--fail-under", type=float, metavar="SCORE", help="exit with 1 if the mutation score is below SCORE")
     run.add_argument("--markdown", metavar="FILE", help="also write a Markdown report to FILE")
@@ -67,6 +74,7 @@ def _parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("prune", parents=[common], help="delete redundant tests (dry run unless --write)")
     pr.add_argument("--write", action="store_true", help="modify the test files")
     pr.add_argument("--quiet", "-q", action="store_true", help="print a summary instead of the diff")
+    pr.add_argument("--force", action="store_true", help="--write even if the test files have uncommitted changes")
 
     sub.add_parser("operators", help="list mutation operators")
     return p
@@ -108,16 +116,31 @@ class ProgressPrinter:
     def __call__(self, event: str, **d) -> None:
         st = self.st
         if event == "baseline":
-            self._line(st("▸ ", "cyan") + f"baseline: running your tests with per-test coverage "
+            runs = f" ({d['run']}/{d['runs']})" if d["runs"] > 1 else ""
+            self._line(st("▸ ", "cyan") + f"baseline{runs}: running your tests with per-test coverage "
                        + st(f"({plural(d['files'], 'source file')}, python: {d['python']})", "dim"))
         elif event == "baseline_done":
-            self._line(st("▸ ", "cyan") + f"baseline: {d['passing']}/{d['tests']} tests pass " + st(f"({seconds(d['wall'])})", "dim"))
+            flaky = st(f", {d['flaky']} flaky", "yellow") if d.get("flaky") else ""
+            self._line(st("▸ ", "cyan") + f"baseline: {d['passing']}/{d['tests']} tests pass{flaky} "
+                       + st(f"({seconds(d['wall'])})", "dim"))
         elif event == "mutants":
             self.total = d["todo"]
             self.start = time.monotonic()
-            self._line(st("▸ ", "cyan") + f"mutants: {d['total']} generated, {d['todo']} reached by tests "
-                       + st(f"→ {plural(d['jobs'], 'worker')}", "dim"))
-        elif event == "mutant_done":
+            self.counts = {"killed": 0, "survived": 0, "other": 0}
+            skipped = f", {d['filtered']} equivalent/duplicate skipped" if d.get("filtered") else ""
+            self._line(st("▸ ", "cyan") + f"mutants: {d['total']} generated{skipped}, {d['todo']} reached by tests "
+                       + st(f"→ {plural(d['jobs'], 'worker')}, {d['mode']} mode", "dim"))
+        elif event == "verify":
+            if self.tty and not self.quiet:
+                print(file=sys.stderr)
+            self.total = d["todo"]
+            self.start = time.monotonic()
+            self.counts = {"killed": 0, "survived": 0, "other": 0}
+            self._line(st("▸ ", "cyan") + f"verify: re-running the reduced suite on {plural(d['todo'], 'mutant')} "
+                       "that removed tests killed")
+        elif event == "verify_done":
+            pass
+        elif event in ("mutant_done",):
             m = d["mutant"]
             key = "killed" if m.status in ("killed", "timeout") else "survived" if m.status == "survived" else "other"
             self.counts[key] += 1
@@ -174,6 +197,11 @@ def cmd_run(args) -> int:
         "seed": args.seed,
         "timeout_factor": args.timeout_factor,
         "fail_under": args.fail_under,
+        "since": args.since,
+        "keep": args.keep,
+        "isolate": args.isolate,
+        "verify": args.verify,
+        "baseline_runs": args.baseline_runs,
     }
     try:
         config = _config(args, overrides)
@@ -263,11 +291,21 @@ def cmd_prune(args) -> int:
     if not plan.changes:
         print(st("  Nothing to prune.", "green"))
         return EXIT_OK
+    if args.write and not args.force:
+        from ._git import dirty_files
+
+        dirty = dirty_files(root)
+        touched = {c.path.resolve() for c in plan.changes}
+        unsafe = sorted(str(p.relative_to(root)) for p in (dirty or []) if p.resolve() in touched)
+        if unsafe:
+            return _error("these test files have uncommitted changes; commit or stash them first so the "
+                          "prune is easy to review and undo (or pass --force): " + ", ".join(unsafe))
     if args.write:
         plan.apply()
         print(st(f"  ✂  Removed {summary}.", "magenta", "bold"))
         print(st("     Tip: run your linter to drop now-unused imports (e.g. `ruff check --fix`),", "dim"))
         print(st("     then `test-reducer` again to confirm the mutation score is unchanged.", "dim"))
+        print(st("     Undo: git checkout -- <files>", "dim"))
     else:
         print(st(f"  Would remove {summary}. ", "bold") + st("Run `test-reducer prune --write` to apply.", "dim"))
     return EXIT_OK

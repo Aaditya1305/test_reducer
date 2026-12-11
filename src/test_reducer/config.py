@@ -50,6 +50,16 @@ class Config:
     #: Analyse a random sample of mutants (faster, slightly less precise).
     max_mutants: Optional[int] = None
     seed: int = 0
+    #: Run every mutant in a fresh process instead of the fork server (slower, safest).
+    isolate: bool = False
+    #: Baseline repetitions; tests whose outcome changes are flaky and left alone.
+    baseline_runs: int = 2
+    #: Re-run the reduced suite against the mutants that removed tests killed.
+    verify: bool = True
+    #: Node-id globs of tests that must never be removed (also: @pytest.mark.keep).
+    keep: List[str] = field(default_factory=list)
+    #: Only tests in files changed since this git ref are candidates for removal.
+    since: Optional[str] = None
     #: Exit non-zero when the mutation score is below this percentage.
     fail_under: Optional[float] = None
     output_dir: str = ".test-reducer"
@@ -65,13 +75,15 @@ class Config:
         unknown = sorted(set(values) - known)
         if unknown:
             raise ConfigError(f"unknown [tool.test-reducer] option(s): {', '.join(unknown)}")
-        for key in ("source", "tests", "exclude", "operators", "plugins", "pytest_args"):
+        for key in ("source", "tests", "exclude", "operators", "plugins", "pytest_args", "keep"):
             if isinstance(values.get(key), str):
                 values[key] = values[key].split() if key == "pytest_args" else [values[key]]
         values["root"] = root
         cfg = cls(**values)
         if cfg.optimize not in ("count", "time"):
             raise ConfigError("optimize must be 'count' or 'time'")
+        if cfg.baseline_runs < 1:
+            raise ConfigError("baseline_runs must be at least 1")
         if cfg.jobs <= 0:
             cfg.jobs = max(1, os.cpu_count() or 1)
         return cfg
