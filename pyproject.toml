@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "test-reducer"
+version = "0.1.0"
+description = "Mutation-guided test suite reduction: keep the tests that catch bugs, delete the rest."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "test-reducer contributors" }]
+keywords = ["testing", "mutation-testing", "pytest", "test-suite-minimization", "test-reduction", "ai-generated-tests"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "pytest>=7.0",
+    "tomli>=1.1; python_version < '3.11'",
+]
+
+[project.urls]
+Homepage = "https://github.com/ccomkhj/test_reducer"
+Issues = "https://github.com/ccomkhj/test_reducer/issues"
+
+[project.scripts]
+test-reducer = "test_reducer.cli:main"
+
+[project.entry-points.pytest11]
+test_reducer = "test_reducer.pytest_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/test_reducer"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/test_reducer", "tests", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# test-reducer analyses itself in CI (see .github/workflows/ci.yml).
+[tool.test-reducer]
+source = ["src/test_reducer"]
+# Runs inside the test subprocesses / renders text: not meaningful to mutate.
+exclude = ["src/test_reducer/runner/worker.py", "src/test_reducer/cli.py", "src/test_reducer/_term.py", "src/test_reducer/report/*"]
