@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import List
+from dataclasses import dataclass
+from typing import Dict, List
 
 from .._term import Style, plural, seconds, truncate, width
-from ..model import Mutant, Report, TestResult, short_nodeid
+from ..model import NO_COVERAGE, SURVIVED, Mutant, Report, TestResult, short_nodeid
 from . import register
 
 
@@ -22,6 +23,46 @@ def redundant_sorted(report: Report) -> List[TestResult]:
         return (rank, t.file, t.nodeid)
 
     return sorted(report.redundant, key=key)
+
+
+@dataclass
+class FileGaps:
+    file: str
+    detected: int = 0
+    survived: int = 0
+    no_coverage: int = 0
+
+    @property
+    def undetected(self) -> int:
+        return self.survived + self.no_coverage
+
+    @property
+    def score(self) -> float:
+        total = self.detected + self.undetected
+        return 100.0 * self.detected / total if total else 0.0
+
+
+def file_gaps(report: Report) -> List[FileGaps]:
+    """Per-file mutant outcomes, files with the most undetected mutants first.
+
+    Only files with at least one undetected mutant are returned; errored mutants are ignored.
+    """
+    by_file: Dict[str, FileGaps] = {}
+    for m in report.mutants:
+        g = by_file.setdefault(m.file, FileGaps(m.file))
+        if m.detected:
+            g.detected += 1
+        elif m.status == SURVIVED:
+            g.survived += 1
+        elif m.status == NO_COVERAGE:
+            g.no_coverage += 1
+    return sorted((g for g in by_file.values() if g.undetected), key=lambda g: (-g.undetected, g.file))
+
+
+def survived_sorted(report: Report) -> List[Mutant]:
+    """Surviving mutants, worst files (most undetected mutants) first, then by position."""
+    rank = {g.file: i for i, g in enumerate(file_gaps(report))}
+    return sorted(report.survived, key=lambda m: (rank[m.file], m.line, m.col))
 
 
 def mutant_label(m: Mutant, limit: int = 60) -> str:
@@ -95,7 +136,19 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
             add(st(f"    … {len(redundant) - limit} more (test-reducer report --all)", "dim"))
         add("")
 
-    survived = sorted(report.survived, key=lambda m: (m.file, m.line, m.col))
+    gaps = file_gaps(report)
+    if len(gaps) > 1:  # one file: the mutant list below says it all
+        add(st(f"  GAPS BY FILE ({len(gaps)})", "bold", "yellow") + st("  undetected mutants (survived + not covered)", "dim"))
+        file_w = min(50, max(len(g.file) for g in gaps[:limit or None]) + 2)
+        for g in gaps[: limit if limit else None]:
+            add(f"    {st(truncate(g.file, file_w - 2), 'cyan'):<{file_w + (9 if color else 0)}}"
+                f"{g.undetected:>5} undetected" + st(f"  ({g.survived} survived, {g.no_coverage} not covered,"
+                                                    f" {g.score:.0f}% score)", "dim"))
+        if limit and len(gaps) > limit:
+            add(st(f"    … {len(gaps) - limit} more", "dim"))
+        add("")
+
+    survived = survived_sorted(report)
     if survived:
         add(st(f"  SURVIVING MUTANTS ({len(survived)})", "bold", "red") + st("  bugs no test catches", "dim"))
         loc_w = min(40, max(len(f"{m.file}:{m.line}") for m in survived) + 2)

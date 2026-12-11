@@ -7,7 +7,7 @@ from typing import List
 from .._term import seconds
 from ..model import Report
 from . import register
-from .console import redundant_sorted
+from .console import file_gaps, redundant_sorted, survived_sorted
 
 
 def _code(text: str) -> str:
@@ -54,9 +54,23 @@ def render_markdown(report: Report, limit: int = 50, **options) -> str:
         add("</details>")
         add("")
 
-    survived = sorted(report.survived, key=lambda m: (m.file, m.line))
+    gaps = file_gaps(report)
+    if len(gaps) > 1:  # one file: the mutant list below says it all
+        add(f"<details><summary><b>Gaps by file ({len(gaps)})</b>: where undetected mutants are</summary>")
+        add("")
+        add("| File | Undetected | Survived | Not covered | Score |")
+        add("|---|---:|---:|---:|---:|")
+        for g in gaps[: limit or None]:
+            add(f"| `{g.file}` | {g.undetected} | {g.survived} | {g.no_coverage} | {g.score:.0f}% |")
+        if limit and len(gaps) > limit:
+            add(f"| … | {len(gaps) - limit} more | | | |")
+        add("")
+        add("</details>")
+        add("")
+
+    survived = survived_sorted(report)
     if survived:
-        add(f"<details><summary><b>Surviving mutants ({len(survived)})</b>: bugs no test catches</summary>")
+        add(f"<details><summary><b>Surviving mutants ({len(survived)})</b>: bugs no test catches, worst files first</summary>")
         add("")
         add("| Location | Original | Mutant |")
         add("|---|---|---|")

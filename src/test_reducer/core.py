@@ -192,7 +192,9 @@ def _baseline(runner: PytestRunner, config: Config, files: List[Path], warnings:
         tests[nodeid].outcome = FLAKY
     failing = [t for t in tests.values() if t.outcome not in ("passed", FLAKY)]
     if failing:
-        warnings.append(f"{len(failing)} test(s) failed or were skipped in the baseline run; they are left untouched")
+        names = ", ".join(t.nodeid for t in failing[:3]) + (", …" if len(failing) > 3 else "")
+        warnings.append(f"{len(failing)} test(s) failed or were skipped in the baseline run; they are left "
+                        f"untouched: {names}")
     if flaky:
         warnings.append(f"{len(flaky)} flaky test(s) changed outcome between baseline runs; they are left "
                         "untouched and never credited with kills")
@@ -381,7 +383,7 @@ def build_report(config: Config, tests: Dict[str, TestResult], mutants: List[Mut
         t.covered_by = red.covered_by.get(nodeid, [])
         t.duplicate_of = red.duplicate_of.get(nodeid)
         if not t.lines and not t.kills:
-            t.reason = "never executes the code under test"
+            t.reason = "kills 0 mutants and runs no source line (at most reads import-time values)"
         elif not t.kills:
             t.reason = "kills 0 mutants: assertions are missing or too weak"
         elif t.duplicate_of:
