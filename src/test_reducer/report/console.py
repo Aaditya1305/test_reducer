@@ -88,7 +88,7 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
 
     redundant = redundant_sorted(report)
     if redundant:
-        add(st(f"  REDUNDANT ({len(redundant)})", "bold", "magenta") + st("  safe to delete", "dim"))
+        add(st(f"  REDUNDANT ({len(redundant)})", "bold", "magenta") + st("  catch nothing the kept tests miss", "dim"))
 
         _test_list(out, st, redundant, limit, "✗", "magenta", w, lambda t: t.reason)
         if limit and len(redundant) > limit:
@@ -114,9 +114,8 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
 
     steps = []
     if s.tests_redundant:
-        steps.append(("test-reducer prune", f"preview deleting {plural(s.tests_redundant, 'redundant test')}"))
-        steps.append(("test-reducer prune --write", "delete them"))
-        steps.append(("pytest --reduced", f"run only the {s.tests_kept} kept tests"))
+        steps.append(("pytest --reduced", f"run only the {s.tests_kept} kept tests (full suite stays for nightly)"))
+        steps.append(("test-reducer prune", f"preview a diff deleting {plural(s.tests_redundant, 'redundant test')}"))
     if s.mutants_survived:
         steps.append(("test-reducer report -f agent", f"prompt for your coding agent to close {plural(s.mutants_survived, 'gap')}"))
     if steps:
